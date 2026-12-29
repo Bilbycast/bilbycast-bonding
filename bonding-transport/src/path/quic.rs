@@ -41,6 +41,7 @@ use quinn::{
     TransportConfig, crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
 use arc_swap::ArcSwapOption;
+use rustls::crypto::CryptoProvider;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -442,7 +443,21 @@ async fn accept_next(endpoint: &Endpoint) -> std::result::Result<Connection, Str
 fn install_default_crypto_provider() {
     // rustls 0.23 requires an explicit default crypto provider. Install
     // `ring` once — idempotent across callers.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = ring_provider().install_default();
+}
+
+/// ring, which rustls 0.23.48 deprecates for having no post-quantum key
+/// exchange. A bond leg keeps it: the alternative, aws-lc-rs, is a C build and
+/// makes every ClientHello larger, a change to make for itself.
+#[allow(deprecated)]
+fn ring_provider() -> CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// The provider the process installed, which is ours unless the application
+/// put its own in first.
+fn crypto_provider() -> Arc<CryptoProvider> {
+    CryptoProvider::get_default().cloned().unwrap_or_else(|| Arc::new(ring_provider()))
 }
 
 fn build_client_config(tls: &QuicTls) -> PathResult<ClientConfig> {
@@ -484,16 +499,13 @@ fn build_client_config(tls: &QuicTls) -> PathResult<ClientConfig> {
                     Ok(HandshakeSignatureValid::assertion())
                 }
                 fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-                    vec![
-                        SignatureScheme::RSA_PKCS1_SHA256,
-                        SignatureScheme::ECDSA_NISTP256_SHA256,
-                        SignatureScheme::ED25519,
-                        SignatureScheme::RSA_PSS_SHA256,
-                    ]
+                    crypto_provider().signature_verification_algorithms.supported_schemes()
                 }
             }
 
-            let mut tls_cfg = rustls::ClientConfig::builder()
+            let mut tls_cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()
+                .map_err(|e| PathError::Other(format!("tls client cfg: {e}")))?
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(SkipVerify))
                 .with_no_client_auth();
@@ -521,7 +533,9 @@ fn build_client_config(tls: &QuicTls) -> PathResult<ClientConfig> {
                     })?;
                 }
             }
-            let mut tls_cfg = rustls::ClientConfig::builder()
+            let mut tls_cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()
+                .map_err(|e| PathError::Other(format!("tls client cfg: {e}")))?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             tls_cfg.alpn_protocols = vec![BOND_ALPN.to_vec()];
@@ -535,11 +549,21 @@ fn build_client_config(tls: &QuicTls) -> PathResult<ClientConfig> {
     Ok(cfg)
 }
 
+/// A self-signed certificate for `names` on a P-256 key. rcgen picks the key by
+/// default, and 0.14.12 moved that from P-256 to P-384, which
+/// a self-signed bond client up to bonding-transport 0.7.2 (edge v0.119.0) does
+/// not accept: its leg would never come up.
+fn self_signed_cert(names: Vec<String>) -> Result<rcgen::CertifiedKey<rcgen::KeyPair>, rcgen::Error> {
+    let signing_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+    let cert = rcgen::CertificateParams::new(names)?.self_signed(&signing_key)?;
+    Ok(rcgen::CertifiedKey { cert, signing_key })
+}
+
 fn build_server_config(tls: &QuicTls) -> PathResult<ServerConfig> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     let (cert_chain, private_key) = match tls {
         QuicTls::SelfSigned => {
-            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])
+            let cert = self_signed_cert(vec!["localhost".into()])
                 .map_err(|e| PathError::Other(format!("self-sign cert: {e}")))?;
             let cert_der = CertificateDer::from(cert.cert.der().to_vec());
             let key_der = PrivateKeyDer::try_from(cert.signing_key.serialize_der())
@@ -562,7 +586,9 @@ fn build_server_config(tls: &QuicTls) -> PathResult<ServerConfig> {
             (certs, key)
         }
     };
-    let mut tls_cfg = rustls::ServerConfig::builder()
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| PathError::Other(format!("tls server cfg: {e}")))?
         .with_no_client_auth()
         .with_single_cert(cert_chain, private_key)
         .map_err(|e| PathError::Other(format!("tls server cfg: {e}")))?;
@@ -586,4 +612,17 @@ fn build_transport_config() -> TransportConfig {
     tc.datagram_receive_buffer_size(Some(8 * 1024 * 1024));
     tc.datagram_send_buffer_size(8 * 1024 * 1024);
     tc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deployed bond clients list the signatures they take, and up to 0.7.2
+    /// the only elliptic curve in that list is P-256.
+    #[test]
+    fn a_self_signed_leg_keeps_the_key_older_clients_accept() {
+        let cert = self_signed_cert(vec!["localhost".into()]).unwrap();
+        assert_eq!(cert.signing_key.algorithm(), &rcgen::PKCS_ECDSA_P256_SHA256);
+    }
 }
