@@ -1,4 +1,4 @@
-//! QUIC path adapter (quinn + rustls + ring).
+//! QUIC path adapter (quinn + rustls + aws-lc-rs).
 //!
 //! Each QUIC-backed bond path is a single QUIC connection. Bond
 //! frames ride the [QUIC DATAGRAM extension] (RFC 9221) — unreliable
@@ -442,22 +442,22 @@ async fn accept_next(endpoint: &Endpoint) -> std::result::Result<Connection, Str
 
 fn install_default_crypto_provider() {
     // rustls 0.23 requires an explicit default crypto provider. Install
-    // `ring` once — idempotent across callers.
-    let _ = ring_provider().install_default();
+    // ours once — idempotent across callers.
+    let _ = own_provider().install_default();
 }
 
-/// ring, which rustls 0.23.48 deprecates for having no post-quantum key
-/// exchange. A bond leg keeps it: the alternative, aws-lc-rs, is a C build and
-/// makes every ClientHello larger, a change to make for itself.
-#[allow(deprecated)]
-fn ring_provider() -> CryptoProvider {
-    rustls::crypto::ring::default_provider()
+/// aws-lc-rs, whose first choice of key exchange is X25519MLKEM768, so that a
+/// leg recorded today stays closed to whoever can break elliptic curves later.
+/// A peer up to bonding-transport 0.7.2 offers elliptic curves only, and the two
+/// meet there.
+fn own_provider() -> CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 /// The provider the process installed, which is ours unless the application
 /// put its own in first.
 fn crypto_provider() -> Arc<CryptoProvider> {
-    CryptoProvider::get_default().cloned().unwrap_or_else(|| Arc::new(ring_provider()))
+    CryptoProvider::get_default().cloned().unwrap_or_else(|| Arc::new(own_provider()))
 }
 
 fn build_client_config(tls: &QuicTls) -> PathResult<ClientConfig> {
@@ -617,6 +617,7 @@ fn build_transport_config() -> TransportConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::crypto::SupportedKxGroup;
 
     /// Deployed bond clients list the signatures they take, and up to 0.7.2
     /// the only elliptic curve in that list is P-256.
@@ -624,5 +625,104 @@ mod tests {
     fn a_self_signed_leg_keeps_the_key_older_clients_accept() {
         let cert = self_signed_cert(vec!["localhost".into()]).unwrap();
         assert_eq!(cert.signing_key.algorithm(), &rcgen::PKCS_ECDSA_P256_SHA256);
+    }
+
+    /// A leg's TLS at both ends, on a certificate of its own.
+    fn leg_tls() -> QuicTls {
+        let made = self_signed_cert(vec!["localhost".into()]).unwrap();
+        let cert = made.cert.pem().into_bytes();
+        QuicTls::Pem {
+            cert_chain: cert.clone(),
+            private_key: made.signing_key.serialize_pem().into_bytes(),
+            client_trust_root: Some(cert),
+        }
+    }
+
+    /// The two ends of `tls` as a peer that does `groups` and nothing else.
+    fn peer_doing(tls: &QuicTls, groups: &[&'static dyn SupportedKxGroup]) -> (ClientConfig, ServerConfig) {
+        let QuicTls::Pem { cert_chain, private_key, .. } = tls else { unreachable!() };
+        let provider = Arc::new(CryptoProvider { kx_groups: groups.to_vec(), ..own_provider() });
+        let cert = rustls_pemfile::certs(&mut cert_chain.as_slice()).next().unwrap().unwrap();
+        let key = rustls_pemfile::private_key(&mut private_key.as_slice()).unwrap().unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.alpn_protocols = vec![BOND_ALPN.to_vec()];
+        let mut server = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        server.alpn_protocols = vec![BOND_ALPN.to_vec()];
+        (
+            ClientConfig::new(Arc::new(QuicClientConfig::try_from(client).unwrap())),
+            ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(server).unwrap())),
+        )
+    }
+
+    /// Handshake `client` with `server` over a link that loses the datagrams
+    /// from the client numbered in `lost`, and say how long it took.
+    async fn handshake(client: ClientConfig, server: ServerConfig, lost: &'static [usize]) -> Duration {
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listening = Endpoint::server(server, any).unwrap();
+        let far = listening.local_addr().unwrap();
+        tokio::spawn(async move {
+            let connection = listening.accept().await.unwrap().await;
+            connection.unwrap().closed().await;
+        });
+        let link = tokio::net::UdpSocket::bind(any).await.unwrap();
+        let near = link.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut buf, mut from_client, mut client) = (vec![0; 2048], 0, None);
+            loop {
+                let (n, from) = link.recv_from(&mut buf).await.unwrap();
+                if from == far {
+                    link.send_to(&buf[..n], client.unwrap()).await.unwrap();
+                    continue;
+                }
+                client = Some(from);
+                from_client += 1;
+                if !lost.contains(&from_client) {
+                    link.send_to(&buf[..n], far).await.unwrap();
+                }
+            }
+        });
+        let dialling = Endpoint::client(any).unwrap();
+        let started = std::time::Instant::now();
+        let connecting = dialling.connect_with(client, near, "localhost").unwrap();
+        tokio::time::timeout(Duration::from_secs(8), connecting)
+            .await
+            .expect("no handshake in 8 s")
+            .expect("handshake");
+        started.elapsed()
+    }
+
+    /// Ours offers and takes the post-quantum exchange, and still meets a peer
+    /// up to bonding-transport 0.7.2, which has only elliptic curves.
+    #[tokio::test]
+    async fn a_leg_does_the_post_quantum_key_exchange_and_still_meets_older_peers() {
+        use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
+        let tls = leg_tls();
+        for groups in [&[X25519MLKEM768][..], &[X25519, SECP256R1, SECP384R1]] {
+            let (client, server) = peer_doing(&tls, groups);
+            handshake(build_client_config(&tls).unwrap(), server, &[]).await;
+            handshake(client, build_server_config(&tls).unwrap(), &[]).await;
+        }
+    }
+
+    /// The post-quantum key share takes the client's first flight to two
+    /// datagrams. Losing either, or both, is made up for.
+    #[tokio::test]
+    async fn a_leg_comes_up_when_its_first_datagrams_are_lost() {
+        let tls = leg_tls();
+        for lost in [&[1][..], &[2], &[1, 2]] {
+            let took = handshake(build_client_config(&tls).unwrap(), build_server_config(&tls).unwrap(), lost).await;
+            assert!(took < Duration::from_secs(4), "{lost:?}: {took:?}");
+        }
     }
 }

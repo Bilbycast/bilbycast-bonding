@@ -32,9 +32,12 @@ arc-swap = "1.9"
 
 # Optional path transports
 rist-transport = { path = "../../bilbycast-rist/rist-transport", optional = true }
-quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio"], optional = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
-rcgen = { version = "0.14", optional = true }
+# QUIC legs do their TLS on aws-lc-rs, for its post-quantum key exchange
+# (bilbycast-edge#251). quinn turns rustls's `ring` provider on by default and
+# rcgen signs with ring by default, so each names its features.
+quinn = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs", "runtime-tokio"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"], optional = true }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"], optional = true }
 rustls-pemfile = { version = "2", optional = true }
 # ChaCha20-Poly1305 AEAD for optional bonded-path encryption (applied
 # only when a key is configured). Same AEAD the edge QUIC tunnel uses.

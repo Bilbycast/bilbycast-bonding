@@ -93,10 +93,9 @@ jobs:
           # The action installs the `minimal` profile, which has no clippy.
           components: clippy
 
-      # No apt step on purpose: this workspace is pure Rust. quinn and rustls
-      # are pinned to the `ring` backend (default-features = false), not
-      # aws-lc-rs, so there is no cmake / nasm / perl requirement — the stock
-      # runner's C compiler is enough for `ring` and `rcgen`.
+      # No apt step on purpose. The only C here is in the crypto libraries:
+      # quinn and rustls do TLS on aws-lc-rs, and ring does the packet AEAD. The
+      # stock runner's C compiler builds both.
 
       # Cargo.lock is gitignored in this repo, so there is no lockfile to hash
       # and `--locked` cannot be used. Key the cache on the manifests instead;
